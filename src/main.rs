@@ -12,18 +12,21 @@
 //!
 //! Currently booper only checks `Cargo.toml` and `.env` but this is likely to expand in the future.
 
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::{path::Path, str::FromStr};
+use std::str::FromStr;
+use std::{fmt::Write as _, process::ExitCode};
 
 use clap::Parser;
 use regex::{Captures, Regex};
 use semver::Version;
 
-fn main() -> Result<(), ()> {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    cli.boop()
+    match cli.boop() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(()) => ExitCode::FAILURE,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,23 +94,6 @@ impl VersionIncrement {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileKind {
-    Precise,
-    Loose,
-    Skip,
-}
-
-impl FileKind {
-    fn new(path: &Path) -> Self {
-        match path.file_name().and_then(|name| name.to_str()) {
-            Some("Cargo.toml") => Self::Precise,
-            Some("Cargo.lock") => Self::Skip,
-            _ => Self::Loose,
-        }
-    }
-}
-
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -132,15 +118,26 @@ struct Cli {
     /// Skips the interactive confirm step
     #[arg(short = 'y', long)]
     force: bool,
+
+    /// Files to modify
+    #[arg(long, default_value = "Cargo.toml,.env")]
+    files: Vec<PathBuf>,
+
+    /// Commit message
+    #[arg(long, default_value = "Version %version%")]
+    commit_message: String,
+
+    /// Check command
+    #[arg(long, default_value = "cargo check")]
+    command: Vec<String>,
 }
 
 impl Cli {
-    fn find_current_version() -> Result<Version, ()> {
+    fn find_current_version(&self) -> Result<Version, ()> {
         let general_precise_regex = Regex::new("((VERSION|version) ?= ?)\"([^\"]+)\"").unwrap();
-        let files = ["Cargo.toml", ".env"];
-        let versions: Vec<String> = files
-            .into_iter()
-            .map(Path::new)
+        let versions: Vec<String> = self
+            .files
+            .iter()
             .filter_map(|file| {
                 let contents = std::fs::read_to_string(file).ok()?;
                 let cap = general_precise_regex.captures(&contents)?;
@@ -158,7 +155,7 @@ impl Cli {
 
     fn boop(&self) -> Result<(), ()> {
         assert_git_clean()?;
-        let from_version = Self::find_current_version()?;
+        let from_version = self.find_current_version()?;
         let last_tag = get_last_tag();
         if let Some(last_tag) = &last_tag {
             let stripped_last_tag = last_tag.strip_prefix('v').unwrap_or(last_tag);
@@ -175,11 +172,6 @@ impl Cli {
 
         eprintln!("Upgrading version {from_version} to {to_version}");
 
-        let precise_regex = regex::Regex::new(&format!(
-            "((VERSION|version) ?= ?)\"(?<replace>{from_version})\"",
-            from_version = regex::escape(&from_version.to_string())
-        ))
-        .unwrap();
         let loose_regex = regex::Regex::new(&format!(
             "\\b(?<replace>{from_version})\\b",
             from_version = regex::escape(&from_version.to_string())
@@ -187,7 +179,6 @@ impl Cli {
         .unwrap();
         let to_version = ToVersion {
             string: to_version.to_string(),
-            precise_regex,
             loose_regex,
         };
 
@@ -227,9 +218,21 @@ impl Cli {
 
         to_version.update_files(&matching_files);
 
-        cargo_check()?;
+        self.command()?;
         eprintln!("Upgraded!");
         self.git_operations(&to_version, last_tag)
+    }
+
+    fn command(&self) -> Result<(), ()> {
+        let mut iter = self.command.iter();
+        assert(
+            std::process::Command::new(iter.next().unwrap())
+                .args(iter)
+                .status()
+                .unwrap()
+                .success(),
+            "command failed",
+        )
     }
 
     fn git_operations(&self, to_version: &ToVersion, last_tag: Option<String>) -> Result<(), ()> {
@@ -243,7 +246,7 @@ impl Cli {
             })
             .unwrap_or_else(|| format!("v{}", &to_version.string));
         if self.commit {
-            let msg = format!("Version {}", &to_version.string);
+            let msg = self.commit_message.replace("%version%", &to_version.string);
             commit(&msg)?;
             if self.push {
                 push()?;
@@ -271,7 +274,6 @@ impl Cli {
 
 struct ToVersion {
     string: String,
-    precise_regex: Regex,
     loose_regex: Regex,
 }
 
@@ -284,13 +286,7 @@ impl ToVersion {
                     return None;
                 }
                 let file = entry.path();
-                let regex = match FileKind::new(file) {
-                    FileKind::Precise => &self.precise_regex,
-                    FileKind::Loose => &self.loose_regex,
-                    FileKind::Skip => {
-                        return None;
-                    }
-                };
+                let regex = &self.loose_regex;
                 let contents = std::fs::read_to_string(file).ok()?;
                 if regex.is_match(&contents) {
                     Some(file.to_path_buf())
@@ -303,11 +299,7 @@ impl ToVersion {
 
     fn update_files(&self, matching_files: &[PathBuf]) {
         for file in matching_files {
-            let regex = match FileKind::new(file) {
-                FileKind::Precise => &self.precise_regex,
-                FileKind::Loose => &self.loose_regex,
-                FileKind::Skip => continue,
-            };
+            let regex = &self.loose_regex;
             let contents = std::fs::read_to_string(file).unwrap();
             let replaced_contents = regex.replace_all(&contents, |caps: &Captures| {
                 caps.get_match()
@@ -339,17 +331,6 @@ fn assert(check: bool, err: &str) -> Result<(), ()> {
         eprintln!("{err}");
         Err(())
     }
-}
-
-fn cargo_check() -> Result<(), ()> {
-    assert(
-        std::process::Command::new("cargo")
-            .args(["check", "-q"])
-            .status()
-            .unwrap()
-            .success(),
-        "cargo check failed",
-    )
 }
 
 fn assert_git_clean() -> Result<(), ()> {
