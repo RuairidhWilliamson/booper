@@ -120,7 +120,7 @@ struct Cli {
     force: bool,
 
     /// Files to modify
-    #[arg(long, default_value = "Cargo.toml,.env")]
+    #[arg(long, default_value = "Cargo.toml")]
     files: Vec<PathBuf>,
 
     /// Commit message
